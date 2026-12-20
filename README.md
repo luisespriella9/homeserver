@@ -312,6 +312,84 @@ sudo ufw status                     # ¿existe la regla de tailscale0?
 - El explorador dice "Falta crear clave.txt…" (error 503): falta el archivo `clave.txt` en `/home/luis/homeserver/` (una línea con la contraseña).
 - Con el exit node no hay internet: falta la regla `ufw route`, el `ip_forward`, o no se aprobó el nodo en el panel.
  
+## 8. Modificar el código a distancia
+ 
+Funciona igual en casa que fuera: con Tailscale conectado en la laptop (sección 7), usa `pipeserver` o la IP `100.x.y.z`. No hace falta abrir nada en el router.
+ 
+> **No uses VS Code con la extensión Remote-SSH** en la Pi: instala un programa que gasta unos 300 MB de RAM y con 512 MB tumba las páginas. Edita en la laptop y manda los cambios con uno de estos métodos.
+ 
+### 8.1 Copiar el archivo y reiniciar
+ 
+Desde PowerShell o Terminal, en la carpeta donde está el archivo:
+ 
+```bash
+scp app.py luis@pipeserver:/home/luis/homeserver/
+ssh -t luis@pipeserver "sudo systemctl restart homeserver"
+```
+ 
+- `-t` hace falta porque `sudo` pide tu contraseña. Sin eso dice `a terminal is required`.
+- Para bloodtests: cambia la carpeta y el nombre (`/home/luis/bloodtests/` y `bloodtests`). Si cambiaste `analizar_resultado.py` o `catalogo_pruebas.csv`, cópialos también.
+ 
+✅ Ver que arrancó bien:
+ 
+```bash
+ssh luis@pipeserver "journalctl -u homeserver -n 20 --no-pager"
+```
+ 
+### 8.2 Con git (recomendado cuando tengas los repos)
+ 
+Editas en la laptop, haces `git push`, y despliegas con una línea:
+ 
+```bash
+ssh -t luis@pipeserver "cd /home/luis/homeserver && git pull && sudo systemctl restart homeserver"
+```
+ 
+`clave.txt`, `explorador.log*` e `indice_archivos.db` están en el `.gitignore`: `git pull` no los toca. Si algo sale mal, vuelves atrás con `git revert` o `git checkout <commit> -- app.py`.
+ 
+**Una sola vez: que la Pi pueda bajar tus repos privados de GitHub** (con una *deploy key*, una llave de solo lectura). GitHub no deja usar la misma llave en dos repos, así que se crea una por repo:
+ 
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/deploy_homeserver -N ""
+ssh-keygen -t ed25519 -f ~/.ssh/deploy_bloodtests -N ""
+cat ~/.ssh/deploy_homeserver.pub     # copia esto
+```
+ 
+En GitHub: el repo → **Settings → Deploy keys → Add deploy key** → pega la llave (sin marcar *Allow write access*). Repite con `deploy_bloodtests.pub` en el otro repo.
+ 
+Luego `nano ~/.ssh/config` y agrega:
+ 
+```
+Host github-homeserver
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/deploy_homeserver
+    IdentitiesOnly yes
+ 
+Host github-bloodtests
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/deploy_bloodtests
+    IdentitiesOnly yes
+```
+ 
+✅ `ssh -T git@github-homeserver` dice `Hi USUARIO/homeserver! You've successfully authenticated`.
+ 
+Para conectar una carpeta que **ya existe** en la Pi con su repo (primero sube el código desde tu laptop con `git push`):
+ 
+```bash
+cd /home/luis/homeserver
+git init -b main
+git remote add origin git@github-homeserver:USUARIO/homeserver.git
+git fetch
+git reset --hard origin/main
+```
+ 
+`reset --hard` reemplaza solo los archivos que están en el repo. Los archivos que git no sigue (`clave.txt`, el log, el índice) se quedan como están. Cambia `USUARIO` por tu usuario de GitHub y `main` si tu rama se llama distinto.
+ 
+### 8.3 Editar directo en la Pi
+ 
+Para un cambio chico: `ssh luis@pipeserver`, luego `nano /home/luis/homeserver/app.py` (Ctrl+O guarda, Ctrl+X sale) y reinicia el servicio. Desde el iPad sirve con una app de terminal como Termius o Blink Shell. Esos cambios hechos a mano en la Pi no llegan a git: si luego haces `git pull` te puede dar conflicto.
+ 
 ## Pendientes (TODO)
  
 - Separar los PDFs por persona (un usuario por familiar, con su carpeta y login).
