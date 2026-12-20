@@ -1,2 +1,4 @@
+indice_archivos.db
+explorador.log*
 clave.txt
-explorador.log
+__pycache__/
