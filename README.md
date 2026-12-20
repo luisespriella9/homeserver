@@ -163,6 +163,71 @@ sudo systemctl enable --now labs
  
 ✅ `sudo systemctl status labs --no-pager | head -5` dice `active (running)`.
  
+## 6. Ver logs y depurar
+ 
+Cuando algo falle, mira primero **qué está corriendo** y **qué dicen los logs**.
+ 
+```bash
+systemctl status bloodtests homeserver --no-pager     # ¿están "active (running)"?
+```
+ 
+**Logs de las páginas** (lo mismo que verías en la terminal si las corrieras a mano):
+ 
+```bash
+journalctl -u bloodtests -n 50 --no-pager     # últimas 50 líneas
+journalctl -u homeserver -f                   # en vivo (Ctrl+C para salir)
+journalctl -u homeserver --since "1 hour ago" # última hora
+journalctl -u homeserver -p err               # solo errores
+```
+ 
+**Log del explorador de fotos** (`homeserver`): guarda los errores con todo el detalle, los archivos que no pudo leer y los intentos de entrar con clave incorrecta (con la IP). Se rota solo (1 MB x 3 copias).
+ 
+```bash
+tail -n 50 /home/luis/homeserver/explorador.log
+tail -f /home/luis/homeserver/explorador.log   # en vivo
+```
+ 
+**Otros logs:**
+ 
+| Qué | Dónde |
+|---|---|
+| Samba (carpeta `photos`) | `sudo ls /var/log/samba/` y `sudo tail -n 50 /var/log/samba/log.<nombre-del-aparato>` |
+| nginx (página del puerto 80) | `sudo tail -n 50 /var/log/nginx/error.log` (y `access.log`) |
+| Firewall (conexiones bloqueadas) | `sudo ufw logging on`, luego `sudo journalctl -k \| grep UFW` |
+| Mensajes del sistema desde el arranque | `journalctl -b -p warning --no-pager` |
+ 
+**Si una página "se crashea" o el Pi se pone lento** (solo tiene 512 MB de RAM):
+ 
+```bash
+free -h                                                        # memoria libre
+journalctl -k | grep -i -E "out of memory|killed process"      # ¿el sistema mató el programa por falta de RAM?
+uptime                                                         # ¿se reinició solo?
+vcgencmd measure_temp                                          # temperatura
+vcgencmd get_throttled                                         # 0x0 = bien; otra cosa = poca corriente o calor
+df -h / /mnt/disk                                              # espacio en microSD y en la USB
+```
+ 
+Si sale `Out of memory` o `Killed process`, el programa gastó más RAM de la que hay. Por eso los videos que el navegador no reproduce (HEVC del iPhone) **no se convierten** en el Pi: solo se avisa y se usa "Descargar original".
+ 
+**Reiniciar** (hazlo siempre después de copiar un `.py` nuevo):
+ 
+```bash
+sudo systemctl restart bloodtests
+sudo systemctl restart homeserver
+sudo systemctl restart smbd
+```
+ 
+**Correr una página a mano para ver el error directo** (apaga el servicio primero, para que no choque el puerto):
+ 
+```bash
+sudo systemctl stop homeserver
+cd /home/luis/homeserver && python3 app.py     # Ctrl+C para salir
+sudo systemctl start homeserver
+```
+ 
+✅ `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5001/` → `401` (pide clave: está cerrada).
+✅ `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/` → `200`.
+ 
 ## Pendientes (TODO)
  
 - Separar los PDFs por persona (un usuario por familiar, con su carpeta y login).
@@ -171,4 +236,6 @@ sudo systemctl enable --now labs
 - VPN para Netflix fuera de casa (WireGuard con PiVPN o Tailscale exit node).
 - Nombre fácil para la casa (DNS local) en vez de la IP.
 - Un segundo respaldo de las fotos: un solo disco no es un backup.
+ 
+- Ver en el navegador los videos HEVC del iPhone (convertirlos a MP4 con ffmpeg). Se probó y tumbó la página por falta de RAM; resolver después (en iPhone: Ajustes → Cámara → Formatos → Más compatible).
  
