@@ -40,7 +40,7 @@ sudo ufw enable
  
 Cada servicio nuevo necesita su regla, siempre con la red correcta (`192.168.68.0/24`, no `192.168.1.0/24`).
  
-✅ `sudo ufw status` solo muestra reglas con `192.168.68.0/24`.
+✅ `sudo ufw status` solo muestra reglas con `192.168.68.0/24` (y, si ya hiciste la sección 7, una para `tailscale0`).
  
 ## 2. Montar la USB (el paso donde salió mal la primera vez)
  
@@ -228,14 +228,99 @@ sudo systemctl start homeserver
 ✅ `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5001/` → `401` (pide clave: está cerrada).
 ✅ `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/` → `200`.
  
+## 7. Acceso desde fuera de casa (Tailscale)
+ 
+Tailscale crea una red privada y cifrada entre tus aparatos (Pi, celular, iPad, laptop). Desde fuera de casa entras a la Pi como si estuvieras en el wifi. **No se abre ningún puerto en el router** y las páginas siguen sin estar en internet. Es gratis para uso personal.
+ 
+### 7.1 Instalar en la Pi (por SSH)
+ 
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+```
+ 
+Muestra un enlace: ábrelo en tu laptop e inicia sesión (Google, Microsoft o Apple). Activa la verificación en dos pasos en esa cuenta. Luego:
+ 
+```bash
+sudo ufw allow in on tailscale0
+tailscale ip -4
+```
+ 
+- La regla de `ufw` deja entrar el tráfico de Tailscale (el firewall solo dejaba la red `192.168.68.0/24`).
+- `tailscale ip -4` muestra la IP de la Pi en Tailscale: algo como `100.x.y.z`. Apúntala.
+- Si usas la página de nginx (puerto 80), agrega `allow 100.64.0.0/10;` junto a `allow 192.168.68.0/24;` en `/etc/nginx/sites-available/default` y recarga: `sudo nginx -t && sudo systemctl reload nginx`.
+ 
+**Importante:** en https://login.tailscale.com/admin/machines, en la fila de la Pi → `⋯` → **Disable key expiry**. Si no, la llave de la Pi vence a los ~6 meses y te quedas sin acceso estando fuera.
+ 
+✅ `tailscale status` muestra la Pi (`pipeserver`) como conectada.
+ 
+### 7.2 Instalar en el celular y el iPad
+ 
+1. Baja la app **Tailscale** (App Store / Play Store).
+2. Inicia sesión con **la misma cuenta** que usaste en la Pi.
+3. Activa el interruptor para conectarte (iOS pide permiso para agregar una VPN: acéptalo).
+ 
+La app debe estar **conectada** para entrar a la Pi. Puedes dejarla siempre encendida: en casa también funciona.
+ 
+### 7.3 Cómo entrar desde el celular o el iPad
+ 
+Usa la IP de Tailscale de la Pi (`100.x.y.z`) o el nombre `pipeserver` (normalmente también funciona).
+ 
+| Qué | Dirección |
+|---|---|
+| Explorador de fotos (pide usuario `luis` y la clave) | `http://100.x.y.z:5001` |
+| Página de laboratorios | `http://100.x.y.z:8000` |
+| Carpeta `photos` (app **Archivos** del iPhone/iPad: ⋯ → *Conectarse al servidor*) | `smb://100.x.y.z` (usuario `luis`, clave de Samba) |
+| Terminal (apps como Termius o Blink Shell) | `ssh luis@100.x.y.z` |
+ 
+Tip (iPad/iPhone): abre el explorador en Safari → Compartir → **Añadir a pantalla de inicio**, y queda como una app.
+ 
+✅ Antes de salir de casa: apaga el wifi del celular, deja Tailscale conectado y abre `http://100.x.y.z:5001` con datos móviles.
+ 
+### 7.4 Usar la Pi como VPN (Netflix en otro país)
+ 
+La Pi puede ser un *exit node* (nodo de salida): el tráfico de tu celular sale a internet desde la IP de tu casa.
+ 
+```bash
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-tailscale.conf
+sudo sysctl -p /etc/sysctl.d/99-tailscale.conf
+sudo tailscale up --advertise-exit-node
+sudo ufw route allow in on tailscale0
+```
+ 
+Luego en https://login.tailscale.com/admin/machines → la Pi → `⋯` → **Edit route settings** → activa **Use as exit node**.
+ 
+En el celular o iPad: app Tailscale → **Exit node** → `pipeserver`. Para dejar de usarlo, elige *None*. Mientras está activo, **todo** el tráfico del aparato pasa por tu casa.
+ 
+Cosas a tener en cuenta:
+- Una IP de casa casi nunca está bloqueada por Netflix (a diferencia de las VPN comerciales), pero Netflix puede cambiar sus reglas y sus términos no son amigables con las VPN. No hay garantía.
+- La velocidad la limita la **subida** de tu internet de casa (HD ≈ 5 Mbps, 4K ≈ 25 Mbps) y que la Pi solo tiene wifi: entra y sale todo por la misma antena.
+- Si en casa se va la luz o el wifi, no hay forma de arreglarlo desde fuera. Las páginas y Tailscale arrancan solos al reiniciar la Pi.
+ 
+✅ Con el exit node activo, en el celular (con datos móviles) abre https://ifconfig.me: debe mostrar la IP pública de tu casa.
+ 
+### 7.5 Si algo falla
+ 
+```bash
+tailscale status                    # ¿la Pi aparece conectada?
+tailscale ping pipeserver           # ¿hay camino desde este aparato a la Pi? (correr en otro aparato)
+sudo systemctl status tailscaled    # ¿el servicio está activo?
+sudo ufw status                     # ¿existe la regla de tailscale0?
+```
+ 
+- No abre la página: revisa que la app Tailscale esté **conectada** y que uses `100.x.y.z`, no `192.168...`.
+- El explorador dice "Falta crear clave.txt…" (error 503): falta el archivo `clave.txt` en `/home/luis/homeserver/` (una línea con la contraseña).
+- Con el exit node no hay internet: falta la regla `ufw route`, el `ip_forward`, o no se aprobó el nodo en el panel.
+ 
 ## Pendientes (TODO)
  
 - Separar los PDFs por persona (un usuario por familiar, con su carpeta y login).
 - Convertir los PDFs a Excel.
 - Descargar el zip de Google Fotos (Takeout) y copiarlo a `/mnt/disk/photos`; sincronizar lo nuevo con Syncthing desde el celular.
-- VPN para Netflix fuera de casa (WireGuard con PiVPN o Tailscale exit node).
+- Probar Netflix fuera del país con el exit node de Tailscale (sección 7.4); comprobarlo estando fuera.
 - Nombre fácil para la casa (DNS local) en vez de la IP.
 - Un segundo respaldo de las fotos: un solo disco no es un backup.
  
 - Ver en el navegador los videos HEVC del iPhone (convertirlos a MP4 con ffmpeg). Se probó y tumbó la página por falta de RAM; resolver después (en iPhone: Ajustes → Cámara → Formatos → Más compatible).
+ 
  
