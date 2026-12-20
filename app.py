@@ -7,7 +7,10 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 import shutil
+import sqlite3
+import time
 import subprocess
 import threading
 from datetime import datetime
@@ -25,6 +28,8 @@ FOTOS_POR_PAGINA = 120
 PUERTO = 5001
 USUARIO = "luis"
 MAX_BYTES_POR_ARCHIVO = 1024 ** 3   # 1 GB por archivo subido
+ARCHIVO_INDICE = Path(__file__).with_name("indice_archivos.db")   # tamaño y huella de cada archivo (para detectar duplicados)
+SEGUNDOS_ENTRE_REVISIONES = 60   # cada cuanto se vuelve a mirar el disco por archivos nuevos (ej. los que llegaron por Samba)
 ARCHIVO_LOG = Path(__file__).with_name("explorador.log")  # errores y accesos fallidos (se rota solo a 1 MB x 3)
 ARCHIVO_CLAVE = Path(__file__).with_name("clave.txt")  # la contraseña va aqui (una linea); no se sube a git
 EXTENSIONES_FOTO = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
@@ -55,6 +60,8 @@ def configurar_log():
  
  
 configurar_log()
+CANDADO_INDICE = threading.Lock()
+ULTIMA_REVISION = {"momento": 0.0}
 CANDADO_MINIATURAS = threading.Lock()  # una miniatura a la vez: la Pi se ahoga si decodifica muchas fotos grandes juntas
  
  
@@ -185,6 +192,87 @@ def pedir_clave():
     return Response("Necesitas usuario y contraseña.", 401, {"WWW-Authenticate": 'Basic realm="Explorador"'})
  
  
+# ================================================================== duplicados
+def abrir_indice() -> sqlite3.Connection:
+    """Abre (y crea la primera vez) el indice de archivos: ruta, tamano, fecha y huella (huella vacia = aun no calculada)."""
+    conexion = sqlite3.connect(ARCHIVO_INDICE, timeout=30)
+    conexion.execute("CREATE TABLE IF NOT EXISTS archivos (ruta TEXT PRIMARY KEY, tamano INTEGER, "
+                     "modificado INTEGER, huella TEXT)")
+    conexion.execute("CREATE INDEX IF NOT EXISTS por_tamano ON archivos (tamano)")
+    return conexion
+ 
+ 
+def calcular_huella(archivo: Path) -> str:
+    """Huella SHA-256 del contenido del archivo (leido por pedazos, casi no gasta memoria)."""
+    huella = hashlib.sha256()
+    with open(archivo, "rb") as f:
+        while pedazo := f.read(1024 * 1024):
+            huella.update(pedazo)
+    return huella.hexdigest()
+ 
+ 
+def revisar_disco(conexion: sqlite3.Connection):
+    """Pone el indice al dia: agrega archivos nuevos o cambiados (sin calcular huellas) y quita los que ya no estan.
+ 
+    Solo lee tamanos y fechas, asi que es rapido. Se hace como mucho una vez por minuto.
+    """
+    if time.time() - ULTIMA_REVISION["momento"] < SEGUNDOS_ENTRE_REVISIONES:
+        return
+    en_disco = {}
+    for carpeta, subcarpetas, archivos in os.walk(RAIZ):
+        subcarpetas[:] = [d for d in subcarpetas if not esta_oculto(Path(d))]
+        for nombre in archivos:
+            if nombre.startswith("."):
+                continue
+            ruta = Path(carpeta) / nombre
+            try:
+                info = ruta.stat()
+            except OSError:
+                continue
+            en_disco[ruta_relativa(ruta)] = (info.st_size, int(info.st_mtime))  # segundos: nanosegundos no caben en SQLite con fechas raras
+    conocidos = {r: (t, m) for r, t, m in conexion.execute("SELECT ruta, tamano, modificado FROM archivos")}
+    conexion.executemany("DELETE FROM archivos WHERE ruta = ?", [(r,) for r in conocidos if r not in en_disco])
+    conexion.executemany("INSERT OR REPLACE INTO archivos (ruta, tamano, modificado, huella) VALUES (?, ?, ?, NULL)",
+                         [(r, t, m) for r, (t, m) in en_disco.items() if conocidos.get(r) != (t, m)])
+    conexion.commit()
+    ULTIMA_REVISION["momento"] = time.time()
+ 
+ 
+def buscar_duplicado(nuevo: Path):
+    """Busca un archivo ya guardado con exactamente el mismo contenido que 'nuevo'.
+ 
+    Devuelve (ruta_del_existente o None, huella_del_nuevo o None). Primero compara solo el tamano:
+    si ningun archivo pesa lo mismo no puede haber duplicado y no se calcula ninguna huella.
+    """
+    tamano = nuevo.stat().st_size
+    with abrir_indice() as conexion:
+        revisar_disco(conexion)
+        candidatos = conexion.execute("SELECT ruta, modificado, huella FROM archivos WHERE tamano = ?", (tamano,)).fetchall()
+        if tamano == 0 or not candidatos:
+            return None, None
+        huella_nueva = calcular_huella(nuevo)
+        for ruta, modificado, huella in candidatos:
+            existente = RAIZ / ruta
+            try:
+                if huella is None:
+                    huella = calcular_huella(existente)
+                    conexion.execute("UPDATE archivos SET huella = ? WHERE ruta = ?", (huella, ruta))
+                    conexion.commit()
+            except OSError:
+                continue
+            if huella == huella_nueva:
+                return ruta, huella_nueva
+    return None, huella_nueva
+ 
+ 
+def registrar_en_indice(archivo: Path, huella=None):
+    """Anota un archivo recien guardado en el indice (con su huella si ya se habia calculado)."""
+    info = archivo.stat()
+    with abrir_indice() as conexion:
+        conexion.execute("INSERT OR REPLACE INTO archivos (ruta, tamano, modificado, huella) VALUES (?, ?, ?, ?)",
+                         (ruta_relativa(archivo), info.st_size, int(info.st_mtime), huella))
+ 
+ 
 # ================================================================== pagina
 PLANTILLA = """
 <!doctype html><html lang="es"><head><meta charset="utf-8">
@@ -266,17 +354,22 @@ PLANTILLA = """
  if(botonSubir){ botonSubir.onclick=async()=>{
    const lista=[...document.getElementById('archivos').files], estado=document.getElementById('estado');
    if(!lista.length){ estado.textContent='Elige archivos primero.'; return; }
-   botonSubir.disabled=true;
+   botonSubir.disabled=true; const omitidas=[];
    for(let i=0;i<lista.length;i++){
      try{ await new Promise((ok,fallo)=>{
        const pedido=new XMLHttpRequest(); pedido.open('POST','/subir/'+encodeURI({{ (ruta or '')|tojson }}));
        pedido.upload.onprogress=e=>{ if(e.lengthComputable) estado.textContent=`Subiendo ${i+1}/${lista.length}: ${Math.round(e.loaded*100/e.total)}%`; };
-       pedido.onload=()=>pedido.status===200?ok():fallo(new Error(`${lista[i].name}: error ${pedido.status}`));
+       pedido.onload=()=>{ if(pedido.status!==200) return fallo(new Error(`${lista[i].name}: error ${pedido.status}`));
+         try{ const r=JSON.parse(pedido.responseText); if(r.duplicado) omitidas.push(`${lista[i].name} (ya estaba en ${r.duplicado})`); }catch(e){}
+         ok(); };
        pedido.onerror=()=>fallo(new Error(`${lista[i].name}: sin conexion`));
        const datos=new FormData(); datos.append('archivo',lista[i]); pedido.send(datos);
      }); }catch(error){ estado.textContent='Fallo: '+error.message; botonSubir.disabled=false; return; }
    }
-   location.reload(); }; }
+   if(!omitidas.length){ location.reload(); return; }
+   estado.textContent=`Subidos ${lista.length-omitidas.length}. Omitidos por duplicado (${omitidas.length}): ${omitidas.join('; ')} `;
+   const recargar=document.createElement('a'); recargar.href=location.href; recargar.textContent='[Recargar]'; estado.appendChild(recargar);
+   botonSubir.disabled=false; }; }
 </script></body></html>
 """
  
@@ -329,8 +422,21 @@ def subir_archivo(ruta):
     nombre = Path((archivo.filename if archivo else "").replace("\\", "/")).name
     if not nombre or esta_oculto(Path(nombre)):
         abort(400)
-    destino = nombre_libre(carpeta, nombre)
-    archivo.save(destino)
+    temporal = carpeta / f".subiendo-{secrets.token_hex(6)}"  # oculto: no sale en listas ni en el indice
+    with CANDADO_INDICE:  # de uno en uno, para que dos subidas iguales no pasen juntas
+        try:
+            archivo.save(temporal)
+            existente, huella = buscar_duplicado(temporal)
+            if existente:
+                temporal.unlink()
+                app.logger.info("Subida omitida: %s ya existe como %s", nombre, existente)
+                return {"ok": True, "duplicado": existente, "nombre": nombre}
+            destino = nombre_libre(carpeta, nombre)
+            temporal.replace(destino)
+            registrar_en_indice(destino, huella)
+        except BaseException:
+            temporal.unlink(missing_ok=True)
+            raise
     return {"ok": True, "nombre": destino.name}
  
  
